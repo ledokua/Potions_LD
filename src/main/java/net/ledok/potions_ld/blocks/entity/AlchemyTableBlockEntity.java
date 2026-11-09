@@ -51,7 +51,8 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
     private static final int UPGRADE_SLOT_3 = 7;
     
     private static final int[] TOP_SLOTS = {INPUT_SLOT_1, INPUT_SLOT_2, INPUT_SLOT_3, INPUT_SLOT_4};
-    private static final int[] SIDE_SLOTS = {INPUT_SLOT_1, INPUT_SLOT_2, INPUT_SLOT_3, INPUT_SLOT_4};
+    /** Sides take ingredients in and give the finished potion out (hoppers, Create funnels and chutes on any side). */
+    private static final int[] SIDE_SLOTS = {INPUT_SLOT_1, INPUT_SLOT_2, INPUT_SLOT_3, INPUT_SLOT_4, OUTPUT_SLOT};
     private static final int[] BOTTOM_SLOTS = {OUTPUT_SLOT};
 
     protected final ContainerData data;
@@ -130,10 +131,8 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
         AlchemyTableBlockEntity main = getMainPart();
         if (main != this) return main.canTakeItemThroughFace(index, stack, direction);
 
-        if (direction == Direction.DOWN) {
-            return index == OUTPUT_SLOT;
-        }
-        return false;
+        // Out from below and from the sides; the top is input only.
+        return direction != Direction.UP && index == OUTPUT_SLOT;
     }
 
     @Override
