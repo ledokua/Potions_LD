@@ -1,61 +1,43 @@
 package net.ledok.potions_ld.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.ledok.potions_ld.registry.EffectRegistry;
 import net.minecraft.core.Holder;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
-import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.level.Level;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import java.util.Iterator;
 import java.util.Map;
 
+/**
+ * Milk (and anything else that clears every effect) does not wash off potion sickness.
+ * <p>
+ * The method is wrapped, not cancelled at its head and rewritten: a head cancel takes the
+ * method away from every other mod that hooks it, so only one such mod could ever win - the
+ * class effects of Yggdrasil Origins keep themselves through milk the same way. Wrapped, the
+ * sickness is set aside, the rest of the chain and vanilla run as usual, and it is put back.
+ * It is taken out of the map directly rather than removed, so nothing is told it left: no
+ * flicker on the client, no "effect removed" hooks firing for it.
+ */
 @Mixin(LivingEntity.class)
-public abstract class LivingEntityMixin extends Entity {
+public abstract class LivingEntityMixin {
 
-    public LivingEntityMixin(EntityType<?> entityType, Level level) {
-        super(entityType, level);
-    }
+    @Shadow
+    @Final
+    private Map<Holder<MobEffect>, MobEffectInstance> activeEffects;
 
-    // In 1.21, the key is likely Holder<MobEffect>, but we only iterate values so generic type erasure saves us here.
-    // However, to be safe and correct, we should treat it as Map<?, MobEffectInstance> or just use the raw type if we are unsure of the key.
-    // But since we only use .values(), Map<MobEffect, MobEffectInstance> is fine for the shadow definition as long as we don't try to put/get with MobEffect keys.
-    @Shadow @Final private Map<MobEffect, MobEffectInstance> activeEffects;
-
-    @Shadow protected abstract void onEffectRemoved(MobEffectInstance effect);
-
-    @Inject(method = "removeAllEffects", at = @At("HEAD"), cancellable = true)
-    private void onRemoveAllEffects(CallbackInfoReturnable<Boolean> cir) {
-        if (this.level().isClientSide) {
-            cir.setReturnValue(false);
-            return;
+    @WrapMethod(method = "removeAllEffects")
+    private boolean potions_ld$keepPotionSickness(Operation<Boolean> original) {
+        MobEffectInstance sickness = activeEffects.remove(EffectRegistry.POTION_SICKNESS);
+        if (sickness == null) return original.call();
+        try {
+            return original.call();
+        } finally {
+            activeEffects.putIfAbsent(EffectRegistry.POTION_SICKNESS, sickness);
         }
-
-        boolean changed = false;
-        Iterator<MobEffectInstance> iterator = this.activeEffects.values().iterator();
-        while (iterator.hasNext()) {
-            MobEffectInstance effect = iterator.next();
-            
-            // Check if it is Potion Sickness
-            // In 1.21, getEffect() returns Holder<MobEffect>.
-            // EffectRegistry.POTION_SICKNESS is also a Holder<MobEffect>.
-            // We should compare them directly.
-            if (effect.getEffect().equals(EffectRegistry.POTION_SICKNESS)) {
-                continue; // Skip removing this effect
-            }
-            
-            this.onEffectRemoved(effect);
-            iterator.remove();
-            changed = true;
-        }
-        cir.setReturnValue(changed);
     }
 }
