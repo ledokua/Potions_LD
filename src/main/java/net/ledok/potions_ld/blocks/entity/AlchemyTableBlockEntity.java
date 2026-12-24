@@ -38,6 +38,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider, ImplementedInventory, WorldlyContainer {
     private final NonNullList<ItemStack> inventory = NonNullList.withSize(8, ItemStack.EMPTY);
@@ -59,6 +60,27 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
     private int progress = 0;
     private int maxProgress = 100;
     private RecipeHolder<PotionBrewingRecipe> activeRecipe = null;
+    /**
+     * The brewing recipe read from NBT, until the first tick looks it up. Chunks load their block entities before the
+     * level is set, so looking it up in loadAdditional failed and every brew in progress was lost (with its consumed
+     * ingredients) on a restart or chunk reload.
+     */
+    @Nullable private ResourceLocation pendingRecipeId = null;
+
+    /**
+     * Bumped on every datapack reload (see PotionsLdMod), so cached recipe lookups are redone against the new recipe list.
+     */
+    public static final AtomicInteger RECIPE_GENERATION = new AtomicInteger();
+
+    // Recipe lookup cache (main part only). findRecipe() walks every brewing recipe, so it only runs again when the
+    // inventory changed (recipeDirty, set by setItem/removeItem/clear/setChanged/load), the recipes reloaded, or the
+    // slot fingerprint below differs (catches in-place stack edits by other mods that skip setChanged()).
+    private boolean recipeDirty = true;
+    @Nullable private RecipeHolder<PotionBrewingRecipe> cachedRecipe = null;
+    private int cachedRecipeGeneration = -1;
+    @Nullable private Object cachedRecipeManager = null;
+    private final Item[] fingerprintItems = new Item[8];
+    private final int[] fingerprintCounts = new int[8];
 
     public AlchemyTableBlockEntity(BlockPos pos, BlockState state) {
         super(BlockEntityTypeRegistry.ALCHEMY_TABLE, pos, state);
@@ -142,6 +164,7 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
             main.setChanged();
             return;
         }
+        this.recipeDirty = true;
         updateBlockState();
         super.setChanged();
     }
@@ -185,6 +208,7 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
             main.setItem(slot, stack);
             return;
         }
+        this.recipeDirty = true;
         ImplementedInventory.super.setItem(slot, stack);
     }
 
@@ -199,6 +223,7 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
     public ItemStack removeItem(int slot, int count) {
         AlchemyTableBlockEntity main = getMainPart();
         if (main != this) return main.removeItem(slot, count);
+        this.recipeDirty = true;
         return ImplementedInventory.super.removeItem(slot, count);
     }
 
@@ -206,6 +231,7 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
     public ItemStack removeItemNoUpdate(int slot) {
         AlchemyTableBlockEntity main = getMainPart();
         if (main != this) return main.removeItemNoUpdate(slot);
+        this.recipeDirty = true;
         return ImplementedInventory.super.removeItemNoUpdate(slot);
     }
 
@@ -216,6 +242,7 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
             main.clearContent();
             return;
         }
+        this.recipeDirty = true;
         ImplementedInventory.super.clearContent();
     }
 
@@ -275,6 +302,8 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
             tag.putInt("alchemy_table.max_progress", maxProgress);
             if (activeRecipe != null) {
                 tag.putString("alchemy_table.active_recipe", activeRecipe.id().toString());
+            } else if (pendingRecipeId != null) {
+                tag.putString("alchemy_table.active_recipe", pendingRecipeId.toString()); // saved again before a tick
             }
         }
     }
@@ -286,17 +315,16 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
         // Only load inventory if we are the main part
         if (this.getBlockState().getValue(AlchemyTableBlock.CHEST_TYPE) == ChestType.LEFT) {
             ContainerHelper.loadAllItems(tag, inventory, registries);
+            this.recipeDirty = true;
             progress = tag.getInt("alchemy_table.progress");
             if (tag.contains("alchemy_table.max_progress")) {
                 maxProgress = tag.getInt("alchemy_table.max_progress");
             }
-            if (tag.contains("alchemy_table.active_recipe") && this.level != null) {
-                ResourceLocation recipeId = ResourceLocation.parse(tag.getString("alchemy_table.active_recipe"));
-                this.level.getRecipeManager().byKey(recipeId).ifPresent(recipe -> {
-                    if (recipe.value() instanceof PotionBrewingRecipe) {
-                        this.activeRecipe = (RecipeHolder<PotionBrewingRecipe>) recipe;
-                    }
-                });
+            this.activeRecipe = null;
+            this.pendingRecipeId = tag.contains("alchemy_table.active_recipe")
+                    ? ResourceLocation.tryParse(tag.getString("alchemy_table.active_recipe")) : null;
+            if (this.level != null) {
+                resolvePendingRecipe(this.level);
             }
         }
     }
@@ -309,6 +337,10 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
         // Double check we are the main part, though the block ticker should handle this
         if (state.getValue(AlchemyTableBlock.CHEST_TYPE) != ChestType.LEFT) {
             return;
+        }
+
+        if (entity.pendingRecipeId != null) {
+            entity.resolvePendingRecipe(level);
         }
 
         if (entity.progress > 0) {
@@ -324,12 +356,19 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
             if (entity.progress >= entity.maxProgress) {
                 craftItem(entity, entity.activeRecipe);
                 entity.resetProgress();
+                // Inventory changed (output): full setChanged so hoppers/funnels and neighbours see it.
+                setChanged(level, pos, state);
+            } else {
+                // Only the progress counter moved: mark the chunk for saving, but skip the
+                // neighbour output-signal update (the block has no comparator output).
+                level.blockEntityChanged(pos);
             }
         } else {
-            Optional<RecipeHolder<PotionBrewingRecipe>> recipe = findRecipe(entity);
+            Optional<RecipeHolder<PotionBrewingRecipe>> recipe = entity.getCachedRecipe(level);
             if (recipe.isPresent() && canCraft(entity, recipe.get())) {
                 entity.activeRecipe = recipe.get();
                 consumeIngredients(entity, entity.activeRecipe);
+                entity.recipeDirty = true; // inputs were shrunk in place
                 entity.progress = 1;
                 
                 int baseTime = entity.activeRecipe.value().cookingTime();
@@ -338,14 +377,65 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
                 } else {
                     entity.maxProgress = baseTime;
                 }
+                setChanged(level, pos, state);
+            }
+            // Idle with no craftable recipe: nothing changed, so no setChanged.
+        }
+    }
+
+    /**
+     * Returns the recipe that matches the current inputs, re-searching only when something that affects matching
+     * changed since the last search (inventory, recipe reload). Caches "no recipe" too.
+     */
+    private Optional<RecipeHolder<PotionBrewingRecipe>> getCachedRecipe(Level level) {
+        Object manager = level.getRecipeManager();
+        int generation = RECIPE_GENERATION.get();
+        boolean fingerprintChanged = updateFingerprint();
+        if (recipeDirty || fingerprintChanged || generation != cachedRecipeGeneration || manager != cachedRecipeManager) {
+            cachedRecipe = findRecipe(this).orElse(null);
+            cachedRecipeGeneration = generation;
+            cachedRecipeManager = manager;
+            recipeDirty = false;
+        }
+        return Optional.ofNullable(cachedRecipe);
+    }
+
+    /** Records item + count of the input and upgrade slots; returns true if any differ from the last call. */
+    private boolean updateFingerprint() {
+        boolean changed = false;
+        for (int i = 0; i < inventory.size(); i++) {
+            if (i == OUTPUT_SLOT) continue;
+            ItemStack stack = inventory.get(i);
+            Item item = stack.getItem();
+            int count = stack.getCount();
+            if (fingerprintItems[i] != item || fingerprintCounts[i] != count) {
+                fingerprintItems[i] = item;
+                fingerprintCounts[i] = count;
+                changed = true;
             }
         }
-        setChanged(level, pos, state);
+        return changed;
+    }
+
+    /** Looks up the recipe id read from NBT; a recipe that no longer exists ends the brew as before. */
+    @SuppressWarnings("unchecked")
+    private void resolvePendingRecipe(Level level) {
+        ResourceLocation id = this.pendingRecipeId;
+        this.pendingRecipeId = null;
+        if (id == null) {
+            return;
+        }
+        level.getRecipeManager().byKey(id).ifPresent(recipe -> {
+            if (recipe.value() instanceof PotionBrewingRecipe) {
+                this.activeRecipe = (RecipeHolder<PotionBrewingRecipe>) recipe;
+            }
+        });
     }
 
     private void resetProgress() {
         this.progress = 0;
         this.activeRecipe = null;
+        this.pendingRecipeId = null;
     }
 
     /** Ambient bubbling particles and an occasional brew sound while a craft is in progress. */
@@ -377,7 +467,7 @@ public class AlchemyTableBlockEntity extends BlockEntity implements MenuProvider
     private static boolean matches(PotionBrewingRecipe recipe, AlchemyTableBlockEntity entity) {
         NonNullList<ItemStack> availableItems = NonNullList.create();
         for (int i = INPUT_SLOT_1; i <= INPUT_SLOT_4; i++) {
-            availableItems.add(entity.getItem(i).copy());
+            availableItems.add(entity.inventory.get(i).copy());
         }
 
         for (CountedIngredient countedIngredient : recipe.ingredients()) {

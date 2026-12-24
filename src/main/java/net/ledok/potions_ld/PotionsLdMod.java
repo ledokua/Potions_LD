@@ -1,6 +1,8 @@
 package net.ledok.potions_ld;
 
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.ledok.potions_ld.blocks.entity.AlchemyTableBlockEntity;
 import net.ledok.potions_ld.blocks.entity.BlockEntityTypeRegistry;
 import net.ledok.potions_ld.config.PotionsLdConfig;
 import net.ledok.potions_ld.registry.BlockRegistry;
@@ -31,5 +33,9 @@ public class PotionsLdMod implements ModInitializer {
         ModBiomeModifications.initialize();
 
         ItemGroupRegistry.initialize();
+
+        // Alchemy tables cache their recipe lookup; a datapack reload invalidates those caches.
+        ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((server, resourceManager, success) ->
+                AlchemyTableBlockEntity.RECIPE_GENERATION.incrementAndGet());
     }
 }
